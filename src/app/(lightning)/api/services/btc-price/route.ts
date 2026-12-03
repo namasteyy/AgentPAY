@@ -1,28 +1,19 @@
-import { NextRequest, NextResponse } from "next/server";
-import { l402Guard } from "@/lib/lightning/l402";
+import { z } from "zod";
+import { paidService } from "@/lib/ai/paid-route";
 
-const SERVICE_ID = process.env.BTC_PRICE_SERVICE_ID || "00000000-0000-0000-0000-000000000000";
-
-export async function GET(req: NextRequest) {
-  const guard = await l402Guard(req, SERVICE_ID, 2); // 2 sats
-  if (guard instanceof NextResponse) return guard;
-  
-  let btc_usd = 94200.50;
-  let change_24h_pct = 2.34;
-  
-  try {
-    const coingeckoRes = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd&include_24hr_change=true");
-    const data = await coingeckoRes.json();
-    btc_usd = data.bitcoin.usd;
-    change_24h_pct = parseFloat((data.bitcoin.usd_24h_change).toFixed(2));
-  } catch (e) {
-    console.error("CoinGecko fetch failed", e);
-  }
-  
-  return NextResponse.json({
-    btc_usd,
-    change_24h_pct,
-    paidWith: guard.token.paymentHash.slice(0, 8) + "...",
-    servicedAt: new Date().toISOString(),
-  });
+async function btcPrice() {
+  const res = await fetch(
+    "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd&include_24hr_change=true",
+    { signal: AbortSignal.timeout(10_000) }
+  );
+  if (!res.ok) throw new Error(`Price source unavailable: HTTP ${res.status}`);
+  const data = await res.json();
+  return {
+    btc_usd: data.bitcoin.usd as number,
+    change_24h_pct: Number((data.bitcoin.usd_24h_change as number).toFixed(2)),
+    source: "coingecko",
+  };
 }
+
+// POST so it works with the generic agent caller (body is ignored).
+export const POST = paidService("btc-price", z.object({}).passthrough(), btcPrice);

@@ -1,82 +1,99 @@
-import crypto from "crypto";
+/**
+ * Buyer-side L402 client used by agents.
+ *
+ * - Enforces a hard spending budget (sats) and a per-call price cap.
+ * - Pays real invoices through Alby (LIGHTNING_MODE=alby, buyer's ALBY_ACCESS_TOKEN)
+ *   or uses the demo payer endpoint (LIGHTNING_MODE=demo).
+ * - Caches credentials per URL so a paid token is reused until it expires.
+ */
+import { LIGHTNING_MODE } from "@/lib/lightning/l402";
+
+export class BudgetExceededError extends Error {}
+
+export interface PaidResponse {
+  response: Response;
+  paidSats: number;
+  paymentHash?: string;
+}
+
 export class AgentWallet {
-  private accessToken: string;
-  private tokenCache: Map<string, string> = new Map();
+  private credentials = new Map<string, string>();
+  spentSats = 0;
 
-  constructor(accessToken: string) {
-    this.accessToken = accessToken;
+  constructor(
+    private readonly budgetSats: number,
+    private readonly albyToken: string | undefined = process.env.ALBY_ACCESS_TOKEN
+  ) {}
+
+  get remainingSats() {
+    return this.budgetSats - this.spentSats;
   }
 
-  // Call any L402-protected API, paying automatically if challenged
-  async callWithPayment(url: string, options: RequestInit = {}): Promise<Response> {
-    // Check token cache first
-    const cached = this.tokenCache.get(url);
-    if (cached) {
-      const res = await fetch(url, {
-        ...options,
-        headers: {
-          ...options.headers,
-          Authorization: `L402 ${cached}`,
-        },
-      });
-      if (res.status !== 402) return res;
-      // Token expired — clear cache and retry
-      this.tokenCache.delete(url);
-    }
-
-    // First attempt — will get 402 if unpaid
-    const challenge = await fetch(url, options);
-    
-    // If it's a backend error (e.g. Alby failed to generate invoice), proactively throw
-    if (challenge.status >= 400 && challenge.status !== 402) {
-      const errData = await challenge.json().catch(() => ({}));
-      throw new Error(errData.error || `Service returned HTTP ${challenge.status}`);
-    }
-    
-    if (challenge.status !== 402) return challenge;
-
-    // Parse the payment challenge
-    const { paymentRequest, paymentHash } = await challenge.json();
-
-    // Pay the invoice via Hackathon Demo Simulation (bypassing Alby)
-    console.log(`💸 Agent simulating payment...`);
-    
-    // Simulate Alby hitting our webhook natively
-    const baseUrl = new URL(url).origin;
-    const payload = JSON.stringify({ type: "invoice.settled", data: { payment_hash: paymentHash } });
-    const sig = crypto.createHmac("sha256", process.env.MDK_WEBHOOK_SECRET || "default_webhook_secret").update(payload).digest("hex");
-    
-    const payRes = await fetch(`${baseUrl}/api/webhooks/payment`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-alby-signature": `sha256=${sig}` },
-      body: payload
-    });
-
-    if (!payRes.ok) throw new Error("Payment simulation failed");
-    console.log(`✅ Agent simulated payment ${paymentHash.slice(0, 8)}...`);
-
-    // Poll for token (webhook might take 1-2 seconds)
-    const token = await this.waitForToken(paymentHash, baseUrl);
-    this.tokenCache.set(url, token);
-
-    // Retry the original request with the token
-    return fetch(url, {
+  async callWithPayment(
+    url: string,
+    options: RequestInit = {},
+    maxPriceSats = Infinity
+  ): Promise<PaidResponse> {
+    const withAuth = (cred: string): RequestInit => ({
       ...options,
-      headers: {
-        ...options.headers,
-        Authorization: `L402 ${token}`,
-      },
+      headers: { ...(options.headers as Record<string, string>), Authorization: `L402 ${cred}` },
     });
+
+    const cached = this.credentials.get(url);
+    if (cached) {
+      const res = await fetch(url, withAuth(cached));
+      if (res.status !== 402 && res.status !== 401) return { response: res, paidSats: 0 };
+      this.credentials.delete(url);
+    }
+
+    const challenge = await fetch(url, options);
+    if (challenge.status !== 402) return { response: challenge, paidSats: 0 };
+
+    const { macaroon, paymentRequest, paymentHash, amount } = await challenge.json();
+    if (!macaroon || !paymentRequest || typeof amount !== "number") {
+      throw new Error("Malformed L402 challenge from service");
+    }
+    if (amount > maxPriceSats) {
+      throw new BudgetExceededError(
+        `Service asked ${amount} sats but the listed price was ${maxPriceSats} sats - refusing to pay`
+      );
+    }
+    if (amount > this.remainingSats) {
+      throw new BudgetExceededError(
+        `Payment of ${amount} sats would exceed the remaining budget (${this.remainingSats} sats)`
+      );
+    }
+
+    const preimage = await this.pay(paymentRequest, macaroon, new URL(url).origin);
+    this.spentSats += amount;
+
+    const cred = `${macaroon}:${preimage}`;
+    this.credentials.set(url, cred);
+    return { response: await fetch(url, withAuth(cred)), paidSats: amount, paymentHash };
   }
 
-  private async waitForToken(paymentHash: string, origin: string, maxWait = 10000): Promise<string> {
-    const start = Date.now();
-    while (Date.now() - start < maxWait) {
-      const res = await fetch(`${origin}/api/token/${paymentHash}`);
+  private async pay(invoice: string, macaroon: string, origin: string): Promise<string> {
+    if (LIGHTNING_MODE === "alby") {
+      if (!this.albyToken) throw new Error("Agent wallet has no ALBY_ACCESS_TOKEN");
+      const res = await fetch("https://api.getalby.com/payments/bolt11", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.albyToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ invoice }),
+      });
+      if (!res.ok) throw new Error(`Lightning payment failed: HTTP ${res.status}`);
       const data = await res.json();
-      if (data.ready) return data.token;
-      await new Promise(r => setTimeout(r, 500));
+      if (!data.payment_preimage) throw new Error("Payment returned no preimage");
+      return data.payment_preimage;
     }
-    throw new Error("Timeout waiting for payment confirmation");
+
+    // Demo mode: simulated payment, no sats move.
+    const res = await fetch(`${origin}/api/demo/pay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ macaroon }),
+    });
+    if (!res.ok) throw new Error(`Demo payment failed: HTTP ${res.status}`);
+    const { preimage } = await res.json();
+    return preimage;
   }
 }

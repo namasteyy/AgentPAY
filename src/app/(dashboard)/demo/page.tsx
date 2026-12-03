@@ -3,7 +3,8 @@ import { useState, useEffect, useRef } from "react";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { BlueprintBackground } from "@/components/ui/BlueprintBackground";
 
-type Step = { label: string; status: "waiting" | "running" | "done" | "error"; detail?: string };
+type Step = { id: string; label: string; status: "waiting" | "running" | "done" | "error"; detail?: string };
+type Rating = { service: string; score: number; reason: string };
 
 function Spinner() {
   return (
@@ -43,6 +44,9 @@ export default function DemoPage() {
   const [displayedSats, setDisplayedSats] = useState(0);
   const [wallet, setWallet] = useState<{ balance_sats: number; lightning_address: string } | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [budget, setBudget] = useState(50);
+  const [minReputation, setMinReputation] = useState(5);
+  const [ratings, setRatings] = useState<Rating[]>([]);
   const paymentQueue = useRef<number[]>([]);
   const processingQueue = useRef(false);
 
@@ -61,8 +65,10 @@ export default function DemoPage() {
     }, 900);
   }
 
-  const updateStep = (index: number, update: Partial<Step>) =>
-    setSteps(prev => prev.map((s, i) => i === index ? { ...s, ...update } : s));
+  const upsertStep = (step: Step) =>
+    setSteps(prev => prev.some(s => s.id === step.id)
+      ? prev.map(s => s.id === step.id ? { ...s, ...step } : s)
+      : [...prev, step]);
 
   const runDemo = async () => {
     setRunning(true);
@@ -72,22 +78,16 @@ export default function DemoPage() {
     paymentQueue.current = [];
     processingQueue.current = false;
 
-    setSteps([
-      { label: "Parsing task intent", status: "running" },
-      { label: "Querying L402 marketplace for relevant capabilities", status: "waiting" },
-      { label: "Evaluating reputation scores and quoting prices", status: "waiting" },
-      { label: "Executing summarization & paying via Lightning", status: "waiting" },
-      { label: "Executing oracle lookup & paying via Lightning", status: "waiting" },
-      { label: "Synthesizing retrieved context into final response", status: "waiting" },
-    ]);
+    setSteps([]);
+    setRatings([]);
 
     try {
       const res = await fetch("/api/demo/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ task }),
+        body: JSON.stringify({ task, budget_sats: budget, min_reputation: minReputation }),
       });
-      if (!res.body) throw new Error("No stream");
+      if (!res.ok || !res.body) throw new Error(`Request failed: HTTP ${res.status}`);
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -101,13 +101,9 @@ export default function DemoPage() {
           for (const line of block.split("\n").filter(l => l.startsWith("data: "))) {
             try {
               const event = JSON.parse(line.slice(6));
-              if (event.type === "init") {
-                setSteps(event.steps);
-              }
-              if (event.type === "step") {
-                if (event.index === -1) setErrorBanner(event.detail);
-                else updateStep(event.index, { status: event.status, detail: event.detail });
-              }
+              if (event.type === "step") upsertStep(event);
+              if (event.type === "error") setErrorBanner(event.detail);
+              if (event.type === "rating") setRatings(prev => [...prev, event]);
               if (event.type === "payment") {
                 paymentQueue.current.push(event.amount);
                 drainQueue();
@@ -117,6 +113,7 @@ export default function DemoPage() {
           }
         }
       }
+      setRunning(false);
     } catch (e: unknown) {
       setRunning(false);
       setErrorBanner(e instanceof Error ? e.message : "Failed to run demo");
@@ -142,7 +139,7 @@ export default function DemoPage() {
             tag="Autonomous Transaction Demo"
             title="Watch an"
             highlight="Agent Pay"
-            description="One agent. Two services. Real Bitcoin. No humans."
+            description="A Claude agent finds services, pays them per call over Lightning within your budget, and an AI judge grades every response."
           />
         </div>
 
@@ -162,6 +159,21 @@ export default function DemoPage() {
               disabled={running}
               className="w-full bg-transparent text-slate-900 dark:text-white text-base font-medium resize-none focus:outline-none"
             />
+
+            <div className="grid grid-cols-2 gap-3 mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
+              <label className="flex flex-col gap-1 text-slate-500">
+                <span className="font-bold uppercase tracking-widest text-[10px]">Budget (sats)</span>
+                <input type="number" min={1} max={1000} value={budget} disabled={running}
+                  onChange={e => setBudget(Number(e.target.value))}
+                  className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1.5 font-mono text-slate-900 dark:text-white" />
+              </label>
+              <label className="flex flex-col gap-1 text-slate-500">
+                <span className="font-bold uppercase tracking-widest text-[10px]">Min reputation (0-10)</span>
+                <input type="number" min={0} max={10} step={0.5} value={minReputation} disabled={running}
+                  onChange={e => setMinReputation(Number(e.target.value))}
+                  className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1.5 font-mono text-slate-900 dark:text-white" />
+              </label>
+            </div>
 
             {!hasRun && (
               <p className="text-xs text-slate-400 dark:text-slate-500 mt-3 mb-4 pt-3 border-t border-slate-100 dark:border-slate-800 leading-relaxed">
@@ -203,8 +215,8 @@ export default function DemoPage() {
                 </div>
               </div>
               <div className="p-3 space-y-1">
-                {steps.map((step, i) => (
-                  <div key={i} className={`flex items-start gap-3 p-4 rounded-xl transition-all duration-300 ${
+                {steps.map((step) => (
+                  <div key={step.id} className={`flex items-start gap-3 p-4 rounded-xl transition-all duration-300 ${
                     step.status === "running" ? "bg-orange-50 dark:bg-orange-500/5 border border-orange-100 dark:border-orange-500/20" :
                     step.status === "waiting" ? "opacity-35" :
                     "hover:bg-slate-50 dark:hover:bg-slate-800/30"
@@ -224,6 +236,23 @@ export default function DemoPage() {
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+
+          {ratings.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm space-y-3">
+              <span className="text-xs font-bold text-slate-600 dark:text-slate-300 uppercase tracking-widest">AI Judge Ratings</span>
+              {ratings.map((r, i) => (
+                <div key={i} className="flex items-start gap-3 text-sm">
+                  <span className={`font-mono font-black px-2 py-0.5 rounded-lg text-xs ${r.score >= 7 ? "bg-green-100 text-green-700" : r.score >= 4 ? "bg-yellow-100 text-yellow-700" : "bg-red-100 text-red-700"}`}>
+                    {r.score.toFixed(1)}
+                  </span>
+                  <div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-200">{r.service}</div>
+                    <div className="text-xs text-slate-500">{r.reason}</div>
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </div>
