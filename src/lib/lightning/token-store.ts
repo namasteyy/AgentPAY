@@ -1,60 +1,37 @@
 /**
- * lib/token-store.ts
- *
- * Token store: maps paymentHash → L402 token string.
- * Uses globalThis to survive Next.js hot reload.
+ * Records L402 payments in Supabase (pending -> confirmed).
+ * The DB trigger on `payments` updates reputation when a payment confirms.
  */
 import { supabaseAdmin } from "@/lib/platform/db";
 
-const g = globalThis as unknown as { __tokenStore?: Map<string, string> };
-const memoryStore = g.__tokenStore ?? (g.__tokenStore = new Map());
-
-async function recordPayment(body: any): Promise<void> {
-  try {
-    if (body.action === "create") {
-      await supabaseAdmin.from("payments").insert({
-        payment_hash: body.payment_hash,
-        service_id: body.service_id,
-        amount_sats: body.amount_sats,
-        buyer_id: body.buyer_id,
-        status: "pending"
-      });
-    } else if (body.action === "confirm") {
-      await supabaseAdmin.from("payments").update({
-        status: "confirmed",
-        confirmed_at: new Date().toISOString()
-      }).eq("payment_hash", body.payment_hash);
-    }
-  } catch (err) {
-    console.warn("[token-store] DB operation failed:", err);
-  }
-}
+const isUuid = (s: string) =>
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
 
 export const tokenStore = {
   async recordCreated(paymentHash: string, serviceId: string, amountSats: number): Promise<void> {
-    await recordPayment({
-      action: "create",
-      payment_hash: paymentHash,
-      service_id: serviceId,
-      amount_sats: amountSats,
-      buyer_id: null,
-    });
+    if (!isUuid(serviceId)) return; // service not registered in DB (e.g. local dev)
+    try {
+      await supabaseAdmin.from("payments").insert({
+        payment_hash: paymentHash,
+        service_id: serviceId,
+        amount_sats: amountSats,
+        status: "pending",
+      });
+    } catch (err) {
+      console.warn("[token-store] insert failed:", err);
+    }
   },
 
-  async set(paymentHash: string, token: string, serviceId: string = "unknown"): Promise<void> {
-    memoryStore.set(paymentHash, token);
-    await recordPayment({
-      action: "confirm",
-      payment_hash: paymentHash,
-    });
-    console.log(`[token-store] Token stored for ${paymentHash.slice(0, 12)}... (service: ${serviceId})`);
-  },
-
-  async get(paymentHash: string): Promise<string | null> {
-    return memoryStore.get(paymentHash) ?? null;
-  },
-
-  clear(): void {
-    memoryStore.clear();
+  /** Idempotent: only pending rows move to confirmed, so reputation counts once. */
+  async confirm(paymentHash: string): Promise<void> {
+    try {
+      await supabaseAdmin
+        .from("payments")
+        .update({ status: "confirmed", confirmed_at: new Date().toISOString() })
+        .eq("payment_hash", paymentHash)
+        .eq("status", "pending");
+    } catch (err) {
+      console.warn("[token-store] confirm failed:", err);
+    }
   },
 };
